@@ -7,6 +7,7 @@ import { ymd, parseYmd, isoWeek, plural } from '../js/dates.js';
 import { makeCal, dayInfo, orthodoxEaster, nextPayday, paydayIn, eventDatesInRange, nextOccurrence, buildCountdowns, countWorkDays, nextHoliday } from '../js/rules.js';
 import { defaultState, normalize, encodeShare, decodeShare, mergeStates } from '../js/store.js';
 import { mercuryRetrogrades, sunTimes, skyIntervals, retrogradeDay } from '../js/astro.js';
+import { dueReminders, reminderKey } from '../js/notify.js';
 import { emptyShared, normalizeShared, mergeShared, canonicalShared, packShared, joinLink, parseJoin } from '../js/shared.js';
 
 const results = [];
@@ -242,6 +243,27 @@ eq('picker 15 (inner) : 45', await tpRun([[3, 68], [9, 104]]), '15:45');
 eq('picker 00 (inner top) : 05', await tpRun([[0, 68], [1, 104]]), '00:05');
 eq('picker 12 (outer top) : 00', await tpRun([[0, 104], [0, 104]]), '12:00');
 eq('picker untouched → fallback', await tpRun([]), '09:00');
+
+{
+  // reminders: 30 min before timed events, 07:00 on the day for all-day ones, once per key
+  const evs = [
+    { id: 'a', title: 'Стоматолог', date: '2026-12-11', time: '14:45', repeat: 'none' },
+    { id: 'b', title: 'ДР', date: '1990-12-11', time: '', repeat: 'yearly' },
+    { id: 'c', title: 'Ночное', date: '2026-12-12', time: '00:10', repeat: 'none', cal: 'fam' },
+    { id: 'd', title: 'Завтра', date: '2026-12-12', time: '', repeat: 'none' },
+  ];
+  const at = (h, m, day = 11) => new Date(2026, 11, day, h, m);
+  const keys = (now, sent) => dueReminders(evs, now, sent).map((r) => r.ev.id);
+  eq('remind: nothing at 06:59', keys(at(6, 59)), []);
+  eq('remind: all-day at 07:00', keys(at(7, 0)), ['b']);
+  eq('remind: 14:14 only all-day', keys(at(14, 14)), ['b']);
+  eq('remind: 14:15 timed due', keys(at(14, 15)), ['b', 'a']);
+  eq('remind: after start not due', keys(at(14, 45)), ['b']);
+  eq('remind: sent is skipped', keys(at(14, 20), { [reminderKey(evs[0], new Date(2026, 11, 11))]: 1, [reminderKey(evs[1], new Date(2026, 11, 11))]: 1 }), []);
+  eq('remind: across midnight', keys(at(23, 45)), ['b', 'c']);
+  eq('remind: key has calendar', reminderKey(evs[2], new Date(2026, 11, 12)), 'fam:c:2026-12-12:00:10');
+  eq('remind: next day all-day', keys(at(7, 30, 12)), ['d']);
+}
 {
   const p = pickTime('10:20', { allowEmpty: true });
   document.querySelector('dialog.tp-dlg [data-tp="clear"]').click();

@@ -22,6 +22,10 @@ import {
 import { placeOf, PLACES, sunTimes, skyIntervals, retrogradeDay, validGeo } from './astro.js';
 import { VERSION } from './version.js';
 import { pickTime } from './timepicker.js';
+import {
+  LEAD_MIN, ALLDAY_AT, loadNotifyPrefs, saveNotifyPrefs, loadSent, markSent, dueReminders, notifySupported,
+  ensurePermission, showNote,
+} from './notify.js';
 
 let state = load();
 const shared = new Map(); // shared calendar id → its events and name (cached on this device)
@@ -1179,6 +1183,8 @@ function renderSettings() {
     <label class="chk"><input type="checkbox" data-s="bigClock"${s.bigClock ? ' checked' : ''}> Аналоговые часы с дугой рабочего дня и небом: большие справа на широком экране, маленькие в «Сегодня» на телефоне</label>
     <p class="muted small">Любой день можно сделать выходным или рабочим: выберите его в календаре.</p>
 
+    ${notifySectionHtml()}
+
     <h3>Перенос между устройствами</h3>
     <p class="muted small">Ссылка содержит все события и настройки. На iPhone приложение на экране «Домой» хранит данные отдельно от Safari — откройте ссылку в нём или вставьте её сюда.</p>
     <div class="btn-row"><button class="btn primary" data-act="share">Получить ссылку</button></div>
@@ -1265,6 +1271,20 @@ async function askPair(c) {
 $('#setBody').addEventListener('change', (e) => {
   const t = e.target;
   if (t.id === 'calSameTok') { $('.cal-own').hidden = t.checked; return; }
+  if (t.dataset.n) {
+    const k = t.dataset.n;
+    (async () => {
+      if (t.checked && !(await ensurePermission())) {
+        t.checked = false;
+        toast('Браузер не разрешил уведомления');
+      }
+      notePrefs = { ...notePrefs, [k]: t.checked };
+      saveNotifyPrefs(notePrefs);
+      renderSettings();
+      if (k === 'remind' && t.checked) checkReminders();
+    })();
+    return;
+  }
   if (t.dataset.cf) {
     const id = t.closest('.cal-row').dataset.cid;
     const s = shared.get(id);
@@ -1328,6 +1348,10 @@ $('#setBody').addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   switch (btn.dataset.act) {
+    case 'note-summary':
+    case 'note-test':
+      noteAction(btn.dataset.act);
+      break;
     case 'geo-locate':
       if (!navigator.geolocation) { toast('Геолокация недоступна в этом браузере'); break; }
       navigator.geolocation.getCurrentPosition((pos) => {
@@ -1619,6 +1643,8 @@ function clearHash() {
 }
 
 async function checkHash() {
+  const dm = /^#day=(\d{4}-\d{2}-\d{2})$/.exec(location.hash);
+  if (dm) { clearHash(); selectDay(parseYmd(dm[1]), { scroll: true }); return; }
   if (location.hash.includes(`${JOIN_PARAM}=`)) {
     const h = location.hash;
     clearHash(); // holds a key and a token
@@ -1805,6 +1831,7 @@ function tick() {
     tickTodayCell();
     renderCountdowns();
   }
+  if (Date.now() - lastRemCheck > 15e3) { lastRemCheck = Date.now(); checkReminders(); }
   timer = setTimeout(tick, 1000 - (Date.now() % 1000) + 20);
 }
 
@@ -1817,12 +1844,135 @@ function syncSoon() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return;
+  if (document.hidden) { summaryOnLeave(); return; }
   tick();
   syncSecondHand();
   checkForUpdate();
   syncSoon();
 });
+
+// ---------- Notifications (only while the calendar runs on this device) ----------
+
+let notePrefs = loadNotifyPrefs();
+// One tab per browser shows reminders: the one holding this lock (the next one takes over on close).
+let remindLeader = !(navigator.locks && navigator.locks.request);
+if (!remindLeader) {
+  navigator.locks.request('good-calendar:reminders', () => new Promise(() => { remindLeader = true; checkReminders(); }))
+    .catch(() => { remindLeader = true; });
+}
+let lastRemCheck = 0;
+let lastSummary = { sig: '', at: 0 };
+
+const notesAllowed = () => notifySupported() && Notification.permission === 'granted';
+const evLine = (ev) => `${ev.time ? `${ev.time} ` : ''}${ev.emoji ? `${ev.emoji} ` : ''}${ev.title}${ev.calName ? ` · ${ev.calName}` : ''}`;
+const eventsOn = (d) => cal.state.events
+  .filter((ev) => eventDatesInRange(ev, d, d).length)
+  .sort((a, b) => (a.time || '').localeCompare(b.time || ''));
+
+/** Today in a few lines: what is left today, tomorrow, and the nearest countdowns. */
+function summaryNote() {
+  now = new Date();
+  const today = startOfDay(now);
+  const title = `${cap(WEEKDAYS[now.getDay()])}, ${now.getDate()} ${MONTHS_GEN[now.getMonth()]} · ${kindLabel(cal.info(now))}`;
+  const hmNow = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const left = eventsOn(today).filter((ev) => !ev.time || ev.time >= hmNow);
+  const lines = left.length ? left.slice(0, 5).map(evLine) : ['Событий на сегодня больше нет'];
+  if (left.length > 5) lines.push(`…и ещё ${left.length - 5}`);
+  const tom = eventsOn(addDays(today, 1));
+  if (tom.length) lines.push(`Завтра: ${tom.slice(0, 3).map(evLine).join(', ')}${tom.length > 3 ? '…' : ''}`);
+  const sig = title + lines.join('\n');
+  const seen = new Set(); // on Friday the work day and the week end at the same moment: show it once
+  const rows = buildCountdowns(cal, now).filter((x) => {
+    if (x.kind === 'event' || seen.has(+x.target)) return false;
+    seen.add(+x.target);
+    return true;
+  });
+  for (const r of rows.slice(0, 3)) {
+    let v;
+    if (r.allDay) {
+      const d = dayDiff(now, r.target);
+      v = d <= 0 ? 'сегодня' : d === 1 ? 'завтра' : `через ${days(d)}`;
+    } else {
+      const ms = r.target - now;
+      v = ms <= 0 ? 'сейчас' : /^До /.test(r.title) ? remainText(ms) : `через ${remainText(ms)}`;
+    }
+    lines.push(`${r.emoji ? `${r.emoji} ` : ''}${r.title}: ${v}`);
+  }
+  return { title, body: lines.join('\n'), sig };
+}
+
+function showSummary({ silent = true } = {}) {
+  const n = summaryNote();
+  lastSummary = { sig: n.sig, at: Date.now() };
+  return showNote(n.title, { body: n.body, tag: 'gc-summary', silent, data: { day: todayKey } });
+}
+
+/** On leaving the app: put the summary into the notification list (again only if it changed or after an hour). */
+function summaryOnLeave() {
+  if (!notePrefs.summary || !notesAllowed()) return;
+  const n = summaryNote();
+  if (n.sig === lastSummary.sig && Date.now() - lastSummary.at < 60 * 60e3) return;
+  showSummary();
+}
+
+function reminderBody(r) {
+  const ev = r.ev;
+  const parts = [];
+  if (r.start) {
+    parts.push(`в ${ev.time}`, `через ${Math.max(1, Math.ceil((r.start - now) / 6e4))} мин`);
+  } else {
+    parts.push(dayDiff(now, r.day) === 0 ? 'сегодня' : fmtShort(r.day, now));
+    const years = ev.repeat === 'yearly' ? r.day.getFullYear() - parseYmd(ev.date).getFullYear() : 0;
+    if (years > 0) parts.push(`${years} ${plural(years, 'год', 'года', 'лет')}`);
+  }
+  if (ev.calName) parts.push(ev.calName);
+  return parts.join(' · ');
+}
+
+async function checkReminders() {
+  if (!notePrefs.remind || !remindLeader || !notesAllowed()) return;
+  now = new Date();
+  for (const r of dueReminders(cal.state.events, now, loadSent())) {
+    if (loadSent()[r.key]) continue; // another tab got there first
+    markSent(r.key);
+    await showNote(`${r.ev.emoji ? `${r.ev.emoji} ` : ''}${r.ev.title}`, { body: reminderBody(r), tag: r.key, data: { day: ymd(r.day) } });
+  }
+}
+
+function notifySectionHtml() {
+  let st;
+  if (!notifySupported()) st = 'Этот браузер не умеет показывать уведомления (на iPhone — только у приложения, добавленного на экран «Домой»).';
+  else if (Notification.permission === 'denied') st = 'Уведомления для этого сайта запрещены в настройках браузера — разрешите их там.';
+  else if (Notification.permission === 'granted') st = 'Разрешение на уведомления есть.';
+  else st = 'Браузер спросит разрешение, когда что-нибудь включите.';
+  return `<h3>Уведомления</h3>
+    <p class="muted small">Только на этом устройстве и только пока календарь открыт: на компьютере хватит вкладки в фоне, а телефон замораживает свёрнутое приложение через несколько минут. ${esc(st)}</p>
+    <label class="chk"><input type="checkbox" data-n="summary"${notePrefs.summary ? ' checked' : ''}> Сводка на сегодня в уведомлениях, когда сворачиваете календарь</label>
+    <label class="chk"><input type="checkbox" data-n="remind"${notePrefs.remind ? ' checked' : ''}> Напоминания: за ${LEAD_MIN} минут до события, о событиях без времени — в ${ALLDAY_AT} в тот день</label>
+    <div class="btn-row"><button class="btn small" data-act="note-summary">Показать сводку</button><button class="btn small ghost" data-act="note-test">Пример напоминания</button></div>`;
+}
+
+async function noteAction(act) {
+  if (!(await ensurePermission())) {
+    toast('Браузер не разрешил уведомления');
+    renderSettings();
+    return;
+  }
+  if (act === 'note-summary') await showSummary({ silent: false });
+  else {
+    const at = new Date(Date.now() + LEAD_MIN * 6e4);
+    await showNote('⏰ Пример напоминания', { body: `в ${pad2(at.getHours())}:${pad2(at.getMinutes())} · через ${LEAD_MIN} мин`, tag: 'gc-test', data: { day: todayKey } });
+  }
+  renderSettings();
+}
+
+/** A tapped notification opens its day (the service worker sends it here). */
+navigator.serviceWorker?.addEventListener('message', (e) => {
+  const d = e.data;
+  if (d && d.gc === 'open-day' && /^\d{4}-\d{2}-\d{2}$/.test(d.day)) selectDay(parseYmd(d.day), { scroll: true });
+});
+
+window.addEventListener('pagehide', summaryOnLeave);
 
 // ---------- Full screen ----------
 

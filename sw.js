@@ -1,5 +1,5 @@
 // Network first (always fresh when online), cache as offline fallback.
-const CACHE = 'good-calendar-v7';
+const CACHE = 'good-calendar-v8';
 const ASSETS = [
   './',
   'index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   'js/sync.js',
   'js/astro.js',
   'js/shared.js',
+  'js/notify.js',
   'js/dates.js',
   'js/rules.js',
   'js/store.js',
@@ -56,5 +57,20 @@ self.addEventListener('fetch', (e) => {
       }
       throw err;
     }
+  })());
+});
+
+// A tapped notification: open the calendar on that day (focus an open window if there is one).
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const day = e.notification.data && e.notification.data.day;
+  e.waitUntil((async () => {
+    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const win = list.find((w) => w.url.startsWith(self.registration.scope));
+    if (win) {
+      if (day) win.postMessage({ gc: 'open-day', day });
+      return win.focus();
+    }
+    return self.clients.openWindow(day ? `./#day=${day}` : './');
   })());
 });
